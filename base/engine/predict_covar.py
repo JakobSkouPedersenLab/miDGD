@@ -1,151 +1,154 @@
+import numpy as np
+import pandas as pd
 import torch
+from scipy import stats
 from tqdm import tqdm
+
 from base.dgd.latent import RepresentationLayer
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-def prepare_potential_reps(sample_list):
-    """
-    takes a list of samples drawn from the DGD's distributions.
-    The length gives the number of distributions which defines
-    the dimensionality of the output tensor.
-    If the list of samples is longer than 1, we will create representations
-    from the combination of each GMM's samples.
-    """
-    return sample_list[0]
-    
-def learn_new_representation(dgd, 
-                             data_loader,
-                             test_epochs=50,
-                             learning_rates=1e-2, 
-                             weight_decay=0.,
-                             betas=(0.5, 0.7),
-                             reduction_type="sum",
-                             resampling_type="mean"):
-    """
-    This function learns a new representation layer for the DGD.
-    The new representation layer is learned by sampling new points
-    from the GMMs and finding the best fitting GMM for each sample.
-    The new representation layer is then optimized to minimize the
-    reconstruction loss of the DGD.
-    """
-    
-    gmm_loss = True
-    n_samples_new = len(data_loader.dataset)
-    potential_reps = prepare_potential_reps([dgd.gmm.sample_new_points(resampling_type)])
-    potential_reps_covar = prepare_potential_reps([dgd.gmm_covar.sample_new_points(resampling_type)])
 
+def _fixed_covariates_for_batch(dgd, labels, batch_size, unseen_covariates, device):
+    '''
+    Builds the per-batch z_covariates dict used to decode new samples with
+    CovariateDGD: covariates in `unseen_covariates` are held at the prior
+    mean over all trained categories (a neutral stand-in for a category
+    never seen during training); every other covariate is looked up per
+    sample from its known, previously-seen category in `labels`.
+    '''
+    z_covariates = {}
+    for name in dgd.covariate_names:
+        if name in unseen_covariates:
+            z_covariates[name] = dgd.covariate_prior_mean(name).unsqueeze(0).expand(batch_size, -1).to(device)
+        else:
+            gmm = dgd.gmm_covariates[name]
+            class_means = gmm.mean.view(gmm.Nclass, gmm.Ncpc, -1).mean(dim=1)
+            z_covariates[name] = class_means[labels[name].to(device)]
+    return z_covariates
+
+
+def learn_new_representation_covar(
+    dgd, data_loader, device,
+    unseen_covariates=(),
+    test_epochs=50, learning_rates=1e-2, weight_decay=0., betas=(0.5, 0.7),
+    reduction_type="sum",
+):
+    '''
+    Learns a new biological RepresentationLayer for samples in `data_loader`
+    against a trained CovariateDGD, using only the mRNA reconstruction and
+    main GMM loss (mirrors `learn_new_representation` in
+    base/engine/predict.py for the plain DGD).
+
+    Covariate representations are held FIXED throughout (never optimized):
+    for a covariate whose category was seen during training, `z_covariates`
+    is looked up from `data_loader.dataset`'s label of the same name
+    (integer-encoded with the exact same categories used at training time);
+    for a covariate listed in `unseen_covariates` (e.g. a wholly new cohort,
+    such as R2/human_smartseq here), it defaults to the prior mean over all
+    trained categories instead. Holding it fixed rather than jointly
+    learning it is what keeps batch signal from leaking into the inferred
+    biological representation.
+    '''
     dgd.eval()
-    # Iterate through the potential representations from GMMs and Covariates GMMs
-    X_mrna = []
-    X_mirna, X_mrna = dgd.decoder(potential_reps.to(device), potential_reps_covar.to(device))
-
-    rep_init_values = torch.zeros((n_samples_new, potential_reps.shape[-1]))
-    rep_covar_init_values = torch.zeros((n_samples_new, potential_reps_covar.shape[-1]))
-
-    for (mrna_data, mirna_data, lib_mrna, lib_mirna, i, label) in tqdm(data_loader.dataset):
-        loss = torch.empty(0).to(device)
-        for X in X_mrna:
-            mrna_recon_loss = dgd.decoder.loss(
-                nn_output=X.to(device), 
-                target=mrna_data.to(device), 
-                scale=lib_mrna, 
-                mod_id="mrna", 
-                feature_ids=None, 
-                reduction="sum", 
-                type="midgd"
-            )
-            loss = torch.cat((loss, mrna_recon_loss.unsqueeze(0)))
-        best_fit_ids = torch.argmin(loss, dim=-1).detach().cpu()
-        rep_init_values[i, :] = potential_reps.clone()[best_fit_ids, :]
-
-    Ntest=len(data_loader.dataset)
-    new_rep = RepresentationLayer(n_rep=dgd.rep_dim, 
-                                  n_sample=Ntest,
-                                  value_init=rep_init_values).to(device)
-    new_rep_covar = RepresentationLayer(n_rep=dgd.rep_dim,
-                                        n_sample=Ntest,
-                                        value_init=rep_covar_init_values).to(device)
+    n_samples = len(data_loader.dataset)
+    new_rep = RepresentationLayer(n_rep=dgd.rep_dim, n_sample=n_samples).to(device)
     test_rep_optimizer = torch.optim.AdamW(new_rep.parameters(), lr=learning_rates, weight_decay=weight_decay, betas=betas)
 
-    for epoch in tqdm(range(test_epochs)):
+    for _ in tqdm(range(test_epochs)):
         test_rep_optimizer.zero_grad()
-        for (mrna_data, mirna_data, lib_mrna, lib_mirna, index, label) in data_loader:
-            mirna_recon_loss, mrna_recon_loss, gmm_loss, gmm_covar_loss = dgd.forward_and_loss(
-                z=new_rep(index),
-                target=[mirna_data.to(device), mrna_data.to(device)],
-                scale=[lib_mirna.unsqueeze(1).to(device), lib_mrna.unsqueeze(1).to(device)], 
-                gmm_loss=gmm_loss,
-                reduction=reduction_type,
-                type="combined"
-            )
+        for (mrna_data, mirna_data, lib_mrna, lib_mirna, index, labels) in data_loader:
+            z_covariates = _fixed_covariates_for_batch(dgd, labels, len(index), unseen_covariates, device)
+            z_rep_batch = new_rep(index)
+            y = dgd.forward(z_rep_batch, z_covariates)
+            mrna_recon_loss = dgd.decoder.loss(
+                y, [mirna_data.to(device), mrna_data.to(device)],
+                [lib_mirna.unsqueeze(1).to(device), lib_mrna.unsqueeze(1).to(device)],
+                reduction=reduction_type, type="combined",
+            )[1]
+            gmm_loss = dgd.gmm(z_rep_batch)
+            gmm_loss = gmm_loss.sum() if reduction_type == "sum" else gmm_loss.mean()
             loss = mrna_recon_loss + gmm_loss
             loss.backward()
         test_rep_optimizer.step()
-    
-    return new_rep 
+
+    return new_rep
 
 
-def learn_new_representation_mrna(dgd, 
-                             data_loader,
-                             test_epochs=50,
-                             learning_rates=1e-2, 
-                             weight_decay=0.,
-                             betas=(0.5, 0.7),
-                             reduction_type="sum",
-                             resampling_type="mean"):
-    """
-    This function learns a new representation layer for the DGD.
-    The new representation layer is learned by sampling new points
-    from the GMMs and finding the best fitting GMM for each sample.
-    The new representation layer is then optimized to minimize the
-    reconstruction loss of the DGD.
-    """
-    
-    gmm_loss = True
-    n_samples_new = len(data_loader.dataset)
-    potential_reps = prepare_potential_reps([dgd.gmm.sample_new_points(resampling_type)])
+def learn_new_representation_unseen_cohort(dgd, data_loader, device, covariate_name="cohort", **kwargs):
+    '''
+    Convenience wrapper around `learn_new_representation_covar` for the
+    common case: every sample in `data_loader` comes from a cohort/batch
+    the model never saw during training (e.g. R2 or human_smartseq here).
+    '''
+    return learn_new_representation_covar(dgd, data_loader, device, unseen_covariates=(covariate_name,), **kwargs)
+
+
+def correct_batch_effect(dgd, z_rep, device, covariate_name, reference_class, other_covariates=None, scale=None):
+    '''
+    Decodes `z_rep` (n_samples, rep_dim) as if every sample had been
+    measured under `reference_class` of `covariate_name` - i.e. the
+    batch-corrected reconstruction. Any other covariate the model has is
+    held at its own per-sample representation if given in
+    `other_covariates` (dict name -> (n_samples, dim) tensor), otherwise at
+    its prior mean. `scale`, if given, is a [mirna_lib, mrna_lib] pair of
+    (n_samples, 1) tensors used to rescale the decoder's probabilities into
+    predicted counts (as in setup_predict.ipynb).
+    '''
+    n = z_rep.shape[0]
+    other_covariates = other_covariates or {}
+    z_covariates = {}
+    for name in dgd.covariate_names:
+        if name == covariate_name:
+            z_covariates[name] = dgd.covariate_class_mean(name, reference_class).unsqueeze(0).expand(n, -1).to(device)
+        elif name in other_covariates:
+            z_covariates[name] = other_covariates[name].to(device)
+        else:
+            z_covariates[name] = dgd.covariate_prior_mean(name).unsqueeze(0).expand(n, -1).to(device)
 
     dgd.eval()
-    X_mirna, X_mrna = dgd.decoder(potential_reps.to(device))
+    with torch.no_grad():
+        mirna_prob, mrna_prob = dgd.forward(z_rep.to(device), z_covariates)
+        if scale is not None:
+            mirna_prob = mirna_prob * scale[0].to(device)
+            mrna_prob = mrna_prob * scale[1].to(device)
+        return mirna_prob, mrna_prob
 
-    rep_init_values = torch.zeros((n_samples_new, potential_reps.shape[-1]))
 
-    for (mrna_data, mirna_data, lib_mrna, lib_mirna, i, label) in tqdm(data_loader.dataset):
-        loss = torch.empty(0).to(device)
-        for X in X_mirna:
-            mirna_recon_loss = dgd.decoder.loss(
-                nn_output=X.to(device), 
-                target=mirna_data.to(device), 
-                scale=lib_mirna, 
-                mod_id="mirna", 
-                feature_ids=None, 
-                reduction="sum", 
-                type="midgd"
-            )
-            loss = torch.cat((loss, mirna_recon_loss.unsqueeze(0)))
-        best_fit_ids = torch.argmin(loss, dim=-1).detach().cpu()
-        rep_init_values[i, :] = potential_reps.clone()[best_fit_ids, :]
+def evaluate_mirna_prediction(pred_df, truth_df, collapse_anno=None):
+    '''
+    Per-miRNA Spearman/Pearson/R2 between predicted and true miRNA
+    expression, NaN-tolerant (only overlapping, non-NaN samples per miRNA
+    are used).
 
-    Ntest=len(data_loader.dataset)
-    new_rep = RepresentationLayer(n_rep=dgd.rep_dim, 
-                                  n_sample=Ntest,
-                                  value_init=rep_init_values).to(device)
-    test_rep_optimizer = torch.optim.AdamW(new_rep.parameters(), lr=learning_rates, weight_decay=weight_decay, betas=betas)
+    `pred_df` is assumed to be at mature (5p/3p) resolution. If
+    `collapse_anno` is given (the `hs_mir_primary_transcript_anno_HGNCmatch`
+    -style annotation dataframe), `pred_df` is first collapsed to base
+    miRNA-family resolution with `collapse_mirna_df` before comparing - the
+    path needed for human_smartseq, whose ground truth is inherently
+    collapsed.
+    '''
+    if collapse_anno is not None:
+        from base.data.harmonize import collapse_mirna_df
+        pred_df = collapse_mirna_df(pred_df, collapse_anno)
 
-    for epoch in tqdm(range(test_epochs)):
-        test_rep_optimizer.zero_grad()
-        for (mrna_data, mirna_data, lib_mrna, lib_mirna, index, label) in data_loader:
-            mirna_recon_loss, mrna_recon_loss, gmm_loss = dgd.forward_and_loss(
-                z=new_rep(index),
-                target=[mirna_data.to(device), mrna_data.to(device)],
-                scale=[lib_mirna.unsqueeze(1).to(device), lib_mrna.unsqueeze(1).to(device)], 
-                gmm_loss=gmm_loss,
-                reduction=reduction_type,
-                type="combined"
-            )
-            loss = mirna_recon_loss + gmm_loss
-            loss.backward()
-        test_rep_optimizer.step()
-    
-    return new_rep 
+    common_samples = pred_df.index.intersection(truth_df.index)
+    common_mirna = pred_df.columns.intersection(truth_df.columns)
+    pred_df = pred_df.loc[common_samples, common_mirna]
+    truth_df = truth_df.loc[common_samples, common_mirna]
+
+    rows = []
+    for col in common_mirna:
+        p = pred_df[col].values.astype(float)
+        t = truth_df[col].values.astype(float)
+        mask = ~np.isnan(t) & ~np.isnan(p)
+        if mask.sum() < 2 or np.std(t[mask]) == 0:
+            continue
+        rho = stats.spearmanr(p[mask], t[mask]).statistic
+        r = stats.pearsonr(p[mask], t[mask]).statistic
+        ss_res = np.sum((t[mask] - p[mask]) ** 2)
+        ss_tot = np.sum((t[mask] - t[mask].mean()) ** 2)
+        r2 = 1 - ss_res / ss_tot if ss_tot > 0 else np.nan
+        rows.append({"miRNA": col, "spearman": rho, "pearson": r, "r2": r2, "n": int(mask.sum())})
+
+    return pd.DataFrame(rows)

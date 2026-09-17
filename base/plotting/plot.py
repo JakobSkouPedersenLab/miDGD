@@ -6,6 +6,19 @@ import torch
 import matplotlib.pyplot as plt
 
 
+def auto_color_mapping(labels):
+    '''
+    Assigns a deterministic categorical color to each unique value in
+    `labels`, so plotting never requires a pre-supplied "color" column.
+    Falls back to a continuous palette if there are more categories than
+    the base categorical palette provides.
+    '''
+    categories = sorted(set(labels))
+    palette = sns.color_palette("tab20", n_colors=len(categories)) \
+        if len(categories) > 10 else sns.color_palette("tab10", n_colors=len(categories))
+    return {cat: palette[i] for i, cat in enumerate(categories)}
+
+
 def plot_latent_space(rep, means, samples, 
                       tissue_labels,
                       color_mapping, epoch=None, fold=0, dataset="Train", 
